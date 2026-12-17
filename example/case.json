@@ -1,0 +1,5 @@
+{
+  "case_id":"synthetic-interface-demo",
+  "task":"Synthetic example only. Plot observed response by input and cohort.",
+  "output_contract":{"required_fields":["case_id","status","plot_evidence"]}
+}

@@ -1,0 +1,5 @@
+{
+  "source": {"path":"synthetic.csv"},
+  "plots":[{"id":"main","kind":"scatter","x":"input","y":"response","group":"cohort","xlabel":"Input (mm)","ylabel":"Response (N)","title":"Synthetic response by cohort","width_mm":120,"dpi":300}],
+  "result_fields":{"plot_evidence":{"$from":"figures/main"}}
+}
