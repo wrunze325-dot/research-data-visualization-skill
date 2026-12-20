@@ -26,6 +26,9 @@ schema, local path, value or result from the dataset name alone.
      or grouped box with median/quartiles/whisker definition and group n.
    - Compare estimates: show the estimate, exact statistic, denominator,
      uncertainty definition and visibly distinguish unavailable uncertainty.
+     For a mean bar, use uncertainty=sd, sem, or ci95 only if requested or
+     scientifically appropriate; ci95 is a two-sided Student t interval.
+     For matched/clustered or nonbar intervals use a case-specific script.
      For count/mean bars use a zero baseline; use dots for nonzero baselines.
    - Ordered trend: real numeric/date order, do not connect nominal groups or
      treat unknown dates as observations. Avoid dual axes and undocumented logs.

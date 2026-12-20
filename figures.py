@@ -16,12 +16,18 @@ from data_core import number
 PALETTE=["#0072B2","#E69F00","#009E73","#CC79A7","#D55E00","#56B4E9","#000000","#8B6B00"]
 MARKERS=("o","s","^","D","P","X","v","p")
 LINES=("-","--",":","-.")
+INTERVALS={"sd":"sample standard deviation (SD)", "sem":"standard error of the mean (SEM)",
+           "ci95":"two-sided 95% Student t confidence interval for the mean"}
 HATCH=("/","\\","xx","..","++","oo","--","**")
 
 def _txt(v):
     if v is None:
         return ""
     return str(v).strip()
+
+def _category(value):
+    text = str(value) if value is not None else ""
+    return text if text.strip() else ""
 
 def _font(text):
     points={ord(c) for c in text if ord(c)>127}
@@ -46,12 +52,25 @@ def _summ(vals, stat, err):
     if stat not in ("mean","median","sum"):
         raise ValueError("choose mean, median, sum or count")
     v={"mean":st.fmean,"median":st.median,"sum":math.fsum}[stat](ys)
-    if err not in (None,"none","sd","sem"):
-        raise ValueError("only explicit SD or SEM supported here; provide external verified intervals otherwise")
-    if err not in (None,"none") and stat!="mean":
-        raise ValueError("SD/SEM shown on mean bars only")
-    return v, (st.stdev(ys)/(math.sqrt(len(ys)) if err=="sem" else 1)
-              if err in ("sd","sem") and len(ys)>1 else None)
+    if err not in (None,"none",*INTERVALS):
+        raise ValueError("supported mean intervals: sd, sem, ci95; use verified external intervals otherwise")
+    if err in (None,"none"):
+        return v,None
+    if stat!="mean":
+        raise ValueError("SD/SEM/CI95 are supported for mean bars only")
+    if len(ys)<2:
+        return v,None
+    sd=st.stdev(ys)
+    if err=="sd":
+        return v,sd
+    sem=sd/math.sqrt(len(ys))
+    if err=="sem":
+        return v,sem
+    try:
+        from scipy.stats import t
+    except ImportError as exc:
+        raise ValueError("ci95 requires SciPy; no substitute interval was drawn") from exc
+    return v,sem*float(t.ppf(.975,len(ys)-1))
 
 def render(plot, rows, columns, outdir):
     out=Path(outdir)
@@ -68,6 +87,8 @@ def render(plot, rows, columns, outdir):
         raise ValueError("an observed numeric field is required")
     stat=plot.get("stat","mean" if y else "count")
     err=plot.get("uncertainty")
+    if kind != "bar" and err not in (None,"none"):
+        raise ValueError("explicit uncertainty is implemented for mean bars only; use a verified case-specific script for other intervals")
     width=float(plot.get("width_mm",120)); height=float(plot.get("height_mm",width*.72))
     dpi=int(plot.get("dpi",300))
     if not 50<=width<=600 or not 35<=height<=600 or not 300<=dpi<=1200:
@@ -85,8 +106,8 @@ def render(plot, rows, columns, outdir):
         raise ValueError("logarithmic histograms require explicit geometry; use a verified case-specific script")
     groups, omitted = {}, []
     for i, r in enumerate(rows,1):
-        gx=_txt(r[g]) if g else ""
-        vx=number(r[x]) if kind in ("line","scatter") else _txt(r[x]) if x else ""
+        gx=_category(r[g]) if g else ""
+        vx=number(r[x]) if kind in ("line","scatter") else _category(r[x]) if x else ""
         vy=number(r[y]) if y else 1.0
         if (g and not gx) or vy is None or (kind!="hist" and vx in (None,"")):
             omitted.append(i)
@@ -104,8 +125,10 @@ def render(plot, rows, columns, outdir):
     for v in groups.values():
         if kind=="line" and len({p[1] for p in v})!=len(v):
             raise ValueError("duplicate x in line plot; specify documented aggregation or use points")
-    labels=[_txt(plot.get("title", "")),_txt(plot.get("xlabel",x or y)),
-            _txt(plot.get("ylabel",y or "Count"))]
+    default_x=y if kind=="hist" else x
+    default_y="Count" if kind=="hist" else y or "Count"
+    labels=[_txt(plot.get("title", "")),_txt(plot.get("xlabel",default_x)),
+            _txt(plot.get("ylabel",default_y))]
     titles=list(groups)+[str(vx) for v in groups.values() for _,vx,_ in v
                          if kind in ("bar","box")]
     choice=_font(" ".join(labels+titles))
@@ -160,17 +183,23 @@ def render(plot, rows, columns, outdir):
                                    linewidth=.55,hatch=HATCH[k],label=label)
                             if e is not None:
                                 ax.errorbar(pos,est,yerr=e,fmt="none",ecolor="#222",capsize=2)
-                            rec={"estimate":est,"uncertainty":e,"statistic":stat}
+                            rec={"estimate":est,"uncertainty":e,"statistic":stat,
+                                 "uncertainty_method":INTERVALS.get(err),
+                                 "interval":None if e is None else [est-e,est+e]}
                         else:
                             bp=ax.boxplot([[a[1] for a in vals]],positions=[pos],
                                           widths=dx*.82,patch_artist=True,manage_ticks=False)
                             bp["boxes"][0].set(facecolor=color,hatch=HATCH[k],label=label)
                             a=np.percentile([a[1] for a in vals],[25,50,75]).tolist()
+                            lo=float(bp["whiskers"][0].get_ydata()[-1])
+                            hi=float(bp["whiskers"][1].get_ydata()[-1])
                             rec={"q1":a[0],"median":a[1],"q3":a[2],
-                                 "whisker_method":"1.5 IQR, farthest inlier"}
+                                 "whisker_method":"1.5 IQR; end at an inlier or the box edge",
+                                 "whisker_low":lo,"whisker_high":hi,
+                                 "outlier_rows":[i for i,v in vals if v<lo or v>hi]}
                         plot_data.append(dict(rec,level=lev,group=gx,n=len(vals),rows=rows_used))
                         label=None
-            ax.set(title=labels[0],xlabel=labels[1],ylabel=labels[2] if kind!="hist" else plot.get("ylabel","Count"))
+            ax.set(title=labels[0],xlabel=labels[1],ylabel=labels[2])
             if g:
                 ax.legend(title=g,frameon=False)
             fig.align_labels()
@@ -189,13 +218,13 @@ def render(plot, rows, columns, outdir):
     caption=(f"{labels[0] or kind.capitalize()}. "
              f"Displayed n={sum(map(len,groups.values()))}; {len(omitted)} records excluded from this panel "
              "for missing or invalid selected fields. "
-             + (f"Bars show {stat}; uncertainty: {err or 'not drawn'}. " if kind=="bar" else
-                "Boxes show median and quartiles; whiskers end at farthest inliers within 1.5 IQR. " if kind=="box" else "")
-             + f"Axes: {labels[1]}, {labels[2] if kind!='hist' else 'Count'}.")
+             + (f"Bars show {stat}; uncertainty: {INTERVALS.get(err, 'not drawn')}. " if kind=="bar" else
+                "Boxes show median and quartiles; whiskers follow the 1.5 IQR rule and do not extend within the box. " if kind=="box" else "")
+             + f"Axes: {labels[1]}, {labels[2]}.")
     if g:
         caption += " Group sizes: " + "; ".join(
             f"{name} (n={len(v)})" for name, v in sorted(groups.items())) + "."
-    if kind=="bar" and err in ("sd","sem"):
+    if kind=="bar" and err in INTERVALS:
         count=sum(rec["uncertainty"] is None for rec in plot_data)
         if count:
             caption += f" {count} group/category estimates have insufficient n for {err.upper()}; intervals are not drawn."
@@ -204,6 +233,7 @@ def render(plot, rows, columns, outdir):
     (out/"caption.txt").write_text(caption+"\n",encoding="utf-8")
     result={"kind":kind,"x":x,"y":y,"group":g,"groups":{a:len(b) for a,b in groups.items()},
             "width_mm":width,"height_mm":height,"dpi":dpi,"xscale":scx,"yscale":scy,
+            "axis_labels":{"x":labels[1],"y":labels[2]},
             "files":files,"caption":caption,"caption_file":"caption.txt","warnings":seen,
             "row_id":"one-based row in the corresponding read snapshot",
             "excluded_row_ids":omitted,"plotted":plot_data}

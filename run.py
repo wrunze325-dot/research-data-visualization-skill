@@ -301,25 +301,45 @@ def snapshot(src, dst):
     return before
 
 
-ARTIFACT_SUFFIX = re.compile(r"\.(png|pdf|svg|tif|tiff|jpeg|jpg|webp|eps|csv|tsv|json|jsonl|txt|md|py|r|sql|xlsx|db|sqlite|sqlite3|html|parquet)$", re.I)
-NON_OUTPUT_KEYS = {"case_id", "status", "input", "original", "source", "source_path", "input_path",
-                   "caption", "title", "xlabel", "ylabel", "description", "detail",
-                   "message", "query", "read_audit", "warnings", "name", "group",
-                   "level", "x", "y", "plot_kind", "kind", "unit", "units", "label"}
+ARTIFACT_FIELDS = {"path", "file", "filename", "artifact", "artifact_path",
+                   "figure_path", "output_file", "snapshot", "rows", "manifest_path",
+                   "caption_file", "result_path", "mapping_path", "replay_path"}
+ARTIFACT_COLLECTIONS = {"artifacts", "files", "output_files", "expected_files",
+                        "figure_paths", "output_paths", "artifact_paths", "exports"}
+TEXT_COLLECTIONS = {"uncertainty", "warnings", "errors", "read_audit",
+                    "change_records", "captions", "description", "note", "notes"}
 
-def output_references(obj, key=None):
-    """Find artifact path values, not captions, measurements or input provenance."""
+
+def output_references(obj, key=None, collection=False):
+    """Check explicit file fields; arbitrary strings are not file references."""
+    field = key.lower() if isinstance(key, str) else ""
+    if field in TEXT_COLLECTIONS:
+        return
     if isinstance(obj, dict):
+        # A named artifact map may store direct path strings or lists.
+        # A record instead carries explicit path fields and inert metadata.
+        named_map = field in ARTIFACT_COLLECTIONS and not (
+            set(obj) & {"path", "file", "filename", "artifact_path", "figure_path"}
+        )
         for k, v in obj.items():
-            if k not in NON_OUTPUT_KEYS:
-                yield from output_references(v, k)
+            direct = (named_map and isinstance(v, (str, list)) and
+                      k not in {"label", "note", "name", "role", "format", "sha256", "checksum"})
+            yield from output_references(v, k, direct)
     elif isinstance(obj, list):
+        explicit = collection or field in ARTIFACT_COLLECTIONS
         for v in obj:
-            yield from output_references(v, key)
+            yield from output_references(v, key, explicit)
     elif isinstance(obj, str) and not obj.startswith(("http://", "https://", "doi:")):
-        if (key in {"path", "artifact_path", "figure_path", "output_file", "snapshot", "rows"}
-                or (ARTIFACT_SUFFIX.search(obj) and re.fullmatch(r"[\w./\\~@%+()\-]{1,500}", obj))):
-            yield obj
+        # Figure/chart can also be a logical ID. Require path syntax for these
+        # two ambiguous labels, but still check actual file references there.
+        figure_ref = field in {"figure", "chart"} and (
+            "/" in obj or chr(92) in obj or bool(re.search(r"\.(?:png|svg|pdf|jpe?g|tiff?)$", obj, re.I))
+        )
+        if (collection or figure_ref or field in ARTIFACT_FIELDS or
+                field.endswith(("_path", "_file", "_filename"))):
+            if field not in {"input_path", "source_path", "original_path"}:
+                yield obj
+
 
 def missing_artifacts(out, result):
     failures = []
@@ -400,12 +420,20 @@ def build(case_path, plan_path, out_dir):
         plots = plan.get("plots")
         if not isinstance(plots, list) or not 1 <= len(plots) <= 24:
             raise ValueError("supply 1–24 explicit plot specifications")
-        for p in plots:
-            key = slug(p["id"])
-            if key in ctx["figures"]:
-                raise ValueError(f"duplicate plot id: {key}")
-            rows, columns = material[p.get("source", default_source)]
+        seen = set()
+        for idx, p in enumerate(plots, 1):
+            key = f"plot #{idx}"
             try:
+                if not isinstance(p, dict):
+                    raise ValueError("plot specification must be an object")
+                key = slug(p.get("id"))
+                if key in seen:
+                    raise ValueError(f"duplicate plot id: {key}")
+                seen.add(key)
+                source_id = p.get("source", default_source)
+                if not isinstance(source_id, str) or source_id not in material:
+                    raise ValueError(f"unknown plot source: {source_id!r}")
+                rows, columns = material[source_id]
                 figdir = artifacts/key
                 figdir.mkdir(exist_ok=True)
                 summary = render(p, rows, columns, figdir)
@@ -421,7 +449,7 @@ def build(case_path, plan_path, out_dir):
                     if "glyph" in detail.lower() or "layout" in detail.lower():
                         ctx["issues"].append({"figure": key, "kind": "render_quality",
                                               "detail": detail})
-            except (ValueError, RuntimeError, OSError) as e:
+            except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError) as e:
                 ctx["issues"].append({"figure": key, "kind": "figure_failed", "detail": str(e)})
         if not ctx["figures"]:
             stage = "failed"
@@ -451,7 +479,7 @@ def build(case_path, plan_path, out_dir):
     write(out/"contract_check.json", checks)
     files = [{"path": f.relative_to(out).as_posix(), "bytes": f.stat().st_size,
               "sha256": sha(f)} for f in sorted(out.rglob("*"))
-             if f.is_file() and not f.is_symlink() and f.name != "manifest.json"]
+             if f.is_file() and not f.is_symlink() and f != out/"manifest.json"]
     write(out/"manifest.json", {"python": platform.python_version(),
                               "case_id": id_of(case), "files": files})
     print(json.dumps(checks, ensure_ascii=False))
@@ -460,16 +488,38 @@ def build(case_path, plan_path, out_dir):
 
 def verify(out_dir):
     p = Path(out_dir).resolve()
-    entries = read(p/"manifest.json")["files"]
     errors = []
-    for e in entries:
-        f = within(p, e["path"])
-        if not f.is_file() or f.stat().st_size != e["bytes"] or sha(f) != e["sha256"]:
-            errors.append(e["path"])
+    paths = set()
+    verified = 0
     artifact_errors = []
-    if "result.json" not in errors:
-        artifact_errors = missing_artifacts(p, read(p/"result.json"))
-    print(json.dumps({"verified": len(entries)-len(errors), "bad_paths": errors,
+    try:
+        entries = read(p/"manifest.json")["files"]
+        if not isinstance(entries, list) or not entries:
+            raise ValueError("manifest.files must be a nonempty list")
+        for e in entries:
+            ref = e["path"]
+            f = within(p, ref)
+            if ref != f.relative_to(p).as_posix() or ref in paths or ref == "manifest.json":
+                raise ValueError(f"duplicate or noncanonical manifest path: {ref!r}")
+            paths.add(ref)
+            if not f.is_file() or f.stat().st_size != e["bytes"] or sha(f) != e["sha256"]:
+                errors.append(ref)
+            else:
+                verified += 1
+        actual = {
+            f.relative_to(p).as_posix() for f in p.rglob("*")
+            if f.is_file() and not f.is_symlink() and f != p/"manifest.json"
+            and "__pycache__" not in f.relative_to(p).parts
+        }
+        errors.extend(f"unlisted file: {ref}" for ref in sorted(actual - paths))
+        for ref in ("result.json", "contract_check.json", "analysis.json"):
+            if ref not in paths:
+                errors.append(f"required file not in manifest: {ref}")
+        if "result.json" in paths and "result.json" not in errors:
+            artifact_errors = missing_artifacts(p, read(p/"result.json"))
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as e:
+        errors.append(f"invalid output manifest or result: {e}")
+    print(json.dumps({"verified": verified, "bad_paths": errors,
                       "artifact_errors": artifact_errors}))
     return int(bool(errors or artifact_errors))
 

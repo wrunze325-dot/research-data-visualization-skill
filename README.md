@@ -63,3 +63,25 @@ case-specific reproducible script for log binning. Raster safety cap: 36 MP.
 
 Use a new empty output directory on each run. For multiple sources set each
 plot source or choose default_source; replay records the effective choice.
+
+
+### Uncertainty, labels, and partial results
+
+A mean bar supports `"uncertainty":"sd"`, `"sem"` or `"ci95"`.
+`ci95` uses SciPy for a two-sided Student t confidence interval, for independent
+observations with an approximately normal mean sampling distribution. Do not use
+it for paired, clustered, or otherwise dependent observations without a matching
+case-specific analysis. With fewer than two observations no interval is drawn.
+Other plot types reject explicit interval requests rather than silently ignoring
+them. Box-plot records include displayed whisker endpoints and outlier row IDs.
+
+The figure, caption and computed metadata use the same axis labels. Nonblank
+category whitespace is preserved; normalize categories only by a declared
+cleanup rule. Format labels explicitly if their displayed forms are ambiguous.
+A malformed plot does not prevent independent sibling plots; a failed source
+load still needs correction before plots using that input can be built.
+
+Use explicit artifact fields like `figure_path`, `caption_file` and `files`.
+An ordinary text value ending in a filename suffix is not evidence of a file.
+Review custom contract fields for existence by opening the referenced artifacts.
+`verify` cross-checks manifest membership, required records, paths and digests.
